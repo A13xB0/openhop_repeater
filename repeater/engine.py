@@ -2478,9 +2478,28 @@ class RepeaterHandler(BaseHandler):
         if rx_id not in ids:
             return None
         bridge_id = ids[1] if ids[0] == rx_id else ids[0]
-        if fabric_cfg.get("repeat_on_ingress") is True:
+        if self._repeats_on_ingress(rx_id):
             return (bridge_id, rx_id)
         return (bridge_id,)
+
+    def _repeats_on_ingress(self, rx_radio_id: str) -> bool:
+        """Whether a packet heard on ``rx_radio_id`` is also repeated on that radio.
+
+        ``radios[].repeat_on_ingress`` decides for its own radio; a radio that
+        leaves it out follows ``fabric.repeat_on_ingress``.
+        """
+        radios_cfg = self.config.get("radios")
+        if isinstance(radios_cfg, list):
+            for entry in radios_cfg:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("id") or entry.get("radio_id") or "") != rx_radio_id:
+                    continue
+                value = entry.get("repeat_on_ingress")
+                if isinstance(value, bool):
+                    return value
+                break
+        return self._fabric_cfg().get("repeat_on_ingress") is True
 
     def _resolve_bridge_pair_tx_radio(self, rx_radio_id: Optional[str]) -> Optional[str]:
         """Return deterministic pair TX radio for bridge mode (A->B, B->A)."""

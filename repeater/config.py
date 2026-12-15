@@ -1368,7 +1368,32 @@ def parse_fabric_fanout_options(fabric_cfg) -> tuple:
     return repeat_on_ingress, origin_tx
 
 
-def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int) -> tuple:
+def radio_repeat_on_ingress_overrides(radios_cfg) -> dict:
+    """Return ``{radio_id: bool}`` for radios that set their own ``repeat_on_ingress``.
+
+    A radio that leaves the key out (or sets it to null) follows
+    ``fabric.repeat_on_ingress``. Raises ValueError for a value that is not a
+    boolean.
+    """
+    overrides = {}
+    if not isinstance(radios_cfg, list):
+        return overrides
+    for entry in radios_cfg:
+        if not isinstance(entry, dict):
+            continue
+        value = entry.get("repeat_on_ingress")
+        if value is None:
+            continue
+        radio_id = str(entry.get("id") or entry.get("radio_id") or "")
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"radios[{radio_id}].repeat_on_ingress must be true or false, got {value!r}"
+            )
+        overrides[radio_id] = value
+    return overrides
+
+
+def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int, radios_cfg=None) -> tuple:
     """Reject fan-out options that have no defined meaning for this radio layout.
 
     Fan-out is defined only for an exactly-two-radio Fabric: ``repeat_on_ingress``
@@ -1376,16 +1401,26 @@ def _validate_fabric_fanout(fabric_cfg, tx_mode: str, radio_count: int) -> tuple
     per radio. Returns the parsed ``(repeat_on_ingress, origin_tx)``.
     """
     repeat_on_ingress, origin_tx = parse_fabric_fanout_options(fabric_cfg)
-    if repeat_on_ingress:
+    overrides = radio_repeat_on_ingress_overrides(radios_cfg)
+    # A radio's own setting wins over the fabric-wide one, so the layout checks
+    # apply when any radio ends up repeating on its ingress.
+    if overrides:
+        names = [
+            str(e.get("id") or e.get("radio_id") or "")
+            for e in radios_cfg or []
+            if isinstance(e, dict)
+        ]
+        repeats = any(overrides.get(name, repeat_on_ingress) for name in names)
+        key = "radios[].repeat_on_ingress"
+    else:
+        repeats = repeat_on_ingress
+        key = "fabric.repeat_on_ingress"
+    if repeats:
         mode_l = (tx_mode or "default").strip().lower()
         if mode_l != "bridge":
-            raise ValueError(
-                f"fabric.repeat_on_ingress requires fabric.tx_mode=bridge (got {tx_mode!r})"
-            )
+            raise ValueError(f"{key} requires fabric.tx_mode=bridge (got {tx_mode!r})")
         if radio_count != 2:
-            raise ValueError(
-                f"fabric.repeat_on_ingress requires exactly two radios (got {radio_count})"
-            )
+            raise ValueError(f"{key} requires exactly two radios (got {radio_count})")
     if origin_tx == "all" and radio_count != 2:
         key = _fabric_origin_tx_entries(fabric_cfg)[0][0]
         raise ValueError(f"fabric.{key}=all requires exactly two radios (got {radio_count})")
@@ -1423,7 +1458,7 @@ def validate_fabric_config(config: dict) -> tuple:
         )
 
     radio_count = len(radios_cfg) if has_radios else 1
-    return _validate_fabric_fanout(fabric_cfg, tx_mode, radio_count)
+    return _validate_fabric_fanout(fabric_cfg, tx_mode, radio_count, radios_cfg)
 
 
 # Air-setting defaults per radio_type, mirroring ``get_radio_for_board``. The
@@ -1817,7 +1852,9 @@ def build_radio_stack(config: dict):
 
     # Validate before opening any hardware so a bad combination fails fast.
     radio_count = len(radios_cfg) if isinstance(radios_cfg, list) and radios_cfg else 1
-    repeat_on_ingress, origin_tx = _validate_fabric_fanout(fabric_cfg, tx_mode, radio_count)
+    repeat_on_ingress, origin_tx = _validate_fabric_fanout(
+        fabric_cfg, tx_mode, radio_count, radios_cfg if isinstance(radios_cfg, list) else None
+    )
 
     meta = {
         "mode": "single",
