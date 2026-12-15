@@ -105,3 +105,71 @@ def test_radios_can_switch_off_a_fabric_wide_repeat_outside_bridge():
     validate_fabric_config(
         {"fabric": {"tx_mode": "sticky", "repeat_on_ingress": True}, "radios": radios}
     )
+
+
+# ---------------------------------------------------------------------------
+# last_hop
+# ---------------------------------------------------------------------------
+
+
+class _Pkt:
+    def __init__(self, hashes, route=1):
+        self.header = route
+        self.payload = bytearray(b"\x00")
+        self._hashes = hashes
+
+    def get_path_hashes_hex(self):
+        return self._hashes
+
+
+def _matches(hashes, op, value, route=1):
+    engine = PolicyEngine(
+        {
+            "enabled": True,
+            "default_action": "allow",
+            "rules": [
+                {
+                    "id": 1,
+                    "if": {"field": "last_hop", "op": op, "value": value},
+                    "then": "log_only",
+                }
+            ],
+        }
+    )
+    return engine.evaluate(_Pkt(hashes, route), {}).matched
+
+
+@pytest.mark.parametrize(
+    "hashes, value, expected",
+    [
+        (["11", "C0"], "C0FFEE", True),  # 1-byte hash: first byte decides
+        (["11", "C0FF"], "C0FFEE", True),
+        (["11", "C0FFEE"], "c0ffee", True),
+        (["11", "C0FFEE"], "0xC0FFEE", True),
+        (["11", "C0FFEF"], "C0FFEE", False),
+        (["C0", "11"], "C0FFEE", False),  # only the newest hop counts
+        ([], "C0FFEE", False),  # heard straight from its sender
+        (["C0FFEE"], "C0FFEE" + "00" * 29, True),  # a full public key
+    ],
+)
+def test_last_hop_matches_over_the_bytes_both_ids_have(hashes, value, expected):
+    assert _matches(hashes, "equals", value) is expected
+    assert _matches(hashes, "starts_with", value) is expected
+
+
+def test_last_hop_in_a_list_and_not_equals():
+    assert _matches(["AB12"], "in", ["C0FFEE", "AB"]) is True
+    assert _matches(["AB12"], "in", ["C0FFEE"]) is False
+    assert _matches(["AB12"], "not_equals", "C0FFEE") is True
+    assert _matches(["C0"], "not_equals", "C0FFEE") is False
+    assert _matches([], "not_equals", "C0FFEE") is False
+
+
+def test_a_direct_packet_has_no_last_hop():
+    # Its path is the route ahead, not the hops behind.
+    assert _matches(["C0"], "equals", "C0", route=2) is False
+
+
+def test_a_bad_node_id_never_matches():
+    assert _matches(["C0"], "equals", "C0F") is False
+    assert _matches(["C0"], "equals", "XYZW") is False
