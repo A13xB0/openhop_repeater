@@ -499,6 +499,8 @@ identities:
 #   # The bridge (other) radio is always attempted first.
 #   # A radio can set its own repeat_on_ingress under radios: (below), which
 #   # wins over this one for packets that radio hears.
+#   # For rules by sender or packet type, a policy rule can name the radios
+#   # with then.tx_radios (see the Policy Engine section of the README).
 #   repeat_on_ingress: false
 #
 #   # Packets this node originates (companions, repeater identity, room servers,

@@ -39,6 +39,9 @@ class PolicyDecision:
     matched: bool = False
     rule_id: Optional[Any] = None
     reason: Optional[str] = None
+    # Radios a matched rule asked to repeat on (``then.tx_radios``); None leaves
+    # the choice to the node's fabric routing.
+    tx_radio_ids: Optional[tuple] = None
 
 
 class PolicyEngine:
@@ -90,8 +93,17 @@ class PolicyEngine:
             action = self._resolve_action(rule)
             rule_id = rule.get("id")
             rule_name = rule.get("name") or "unnamed"
+            tx_radio_ids = self._resolve_tx_radios(rule) if action != "drop" else None
             reason = f"Policy rule matched: id={rule_id}, name={rule_name}, action={action}"
-            return PolicyDecision(action=action, matched=True, rule_id=rule_id, reason=reason)
+            if tx_radio_ids:
+                reason += f", tx_radios={','.join(tx_radio_ids)}"
+            return PolicyDecision(
+                action=action,
+                matched=True,
+                rule_id=rule_id,
+                reason=reason,
+                tx_radio_ids=tx_radio_ids,
+            )
 
         return PolicyDecision(action=self.default_action, matched=False, reason="default_action")
 
@@ -112,6 +124,31 @@ class PolicyEngine:
             logger.warning("Unsupported policy action '%s', coercing to 'allow'", action)
             return "allow"
         return action
+
+    @staticmethod
+    def _resolve_tx_radios(rule: dict) -> Optional[tuple]:
+        """Radio ids from ``then.tx_radios``: a list, or one comma-separated string.
+
+        Order is kept and repeats dropped. Anything else, or an empty list, means
+        no override.
+        """
+        then_block = rule.get("then")
+        raw = then_block.get("tx_radios") if isinstance(then_block, dict) else None
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        if not isinstance(raw, (list, tuple)):
+            logger.warning("Policy rule %s: tx_radios must be a list of radio ids", rule.get("id"))
+            return None
+        ids: list[str] = []
+        for item in raw:
+            if item is None:
+                continue
+            rid = str(item).strip()
+            if rid and rid not in ids:
+                ids.append(rid)
+        return tuple(ids) or None
 
     def _rule_matches(self, rule: dict, packet, context: dict) -> bool:
         cond = rule.get("if", {})

@@ -15,6 +15,8 @@ import pytest
 from repeater.config import validate_fabric_config
 from repeater.policy_engine import PolicyEngine
 from tests.test_fabric_fanout import (
+    LOCAL_HASH,
+    _direct,
     _flood,
     _Rig,
     _rx,
@@ -108,6 +110,80 @@ def test_radios_can_switch_off_a_fabric_wide_repeat_outside_bridge():
 
 
 # ---------------------------------------------------------------------------
+# then.tx_radios
+# ---------------------------------------------------------------------------
+
+DISCORD_RULES = [
+    _rule(
+        "yagi-c0ffee-omni-only",
+        [_heard_on("link"), {"field": "last_hop", "op": "starts_with", "value": "C0FFEE"}],
+        tx_radios=["local"],
+    ),
+    _rule("omni-both", [_heard_on("local")], tx_radios=["local", "link"]),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ingress, last_hop, expected",
+    [
+        ("link", C0FFEE, ["local"]),  # Yagi heard C0FFEE: omni only
+        ("local", OTHER, ["local", "link"]),  # omni heard anything: both
+        ("local", C0FFEE, ["local", "link"]),
+        ("link", OTHER, ["local"]),  # no rule: the bridge sends it out the omni
+    ],
+)
+async def test_the_discord_setup(ingress, last_hop, expected):
+    rig = _rig(rules=DISCORD_RULES)
+    pkt = _flood(path=bytes([0x11, last_hop]), rx=ingress)
+    assert await rig.handler(pkt, _rx(ingress)) is True
+    assert rig.air.order == expected
+    assert rig.records()[-1]["tx_radio_ids"] == expected
+    # Still one forwarding decision: the path gained our hash once.
+    assert {bytes(p.path) for _, p in rig.sent_packets} == {bytes([0x11, last_hop, LOCAL_HASH])}
+
+
+@pytest.mark.asyncio
+async def test_tx_radios_works_outside_bridge_mode():
+    rig = _rig(
+        fabric={"tx_mode": "default"}, rules=[_rule("both", [], tx_radios=["link", "local"])]
+    )
+    rig.handler.policy_engine.rules[0]["if"] = {"all": [_heard_on("local")]}
+    assert await rig.handler(_flood(rx="local"), _rx("local")) is True
+    assert rig.air.order == ["link", "local"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_radios_are_skipped_and_logged_once(caplog):
+    rig = _rig(rules=[_rule("typo", [_heard_on("local")], tx_radios=["omni", "link"])])
+    for payload in (b"\x01\x02", b"\x03\x04"):
+        assert await rig.handler(_flood(payload=payload, rx="local"), _rx("local")) is True
+    assert rig.air.order == ["link", "link"]
+    assert sum("not radios on this node" in r.message for r in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rule_naming_no_known_radio_falls_back_to_the_fabric():
+    rig = _rig(rules=[_rule("typo", [_heard_on("local")], tx_radios=["omni"])])
+    assert await rig.handler(_flood(rx="local"), _rx("local")) is True
+    assert rig.air.order == ["link"]
+
+
+@pytest.mark.asyncio
+async def test_drop_still_drops_whatever_radios_it_names():
+    rig = _rig(rules=[_rule("drop", [_heard_on("local")], tx_radios=["link"], action="drop")])
+    assert await rig.handler(_flood(rx="local"), _rx("local")) is False
+    assert rig.air.frames == []
+
+
+@pytest.mark.asyncio
+async def test_tx_radios_routes_direct_packets_too():
+    rig = _rig(rules=[_rule("stay", [_heard_on("link")], tx_radios=["link"])])
+    assert await rig.handler(_direct(rx="link"), _rx("link")) is True
+    assert rig.air.order == ["link"]
+
+
+# ---------------------------------------------------------------------------
 # last_hop
 # ---------------------------------------------------------------------------
 
@@ -173,3 +249,24 @@ def test_a_direct_packet_has_no_last_hop():
 def test_a_bad_node_id_never_matches():
     assert _matches(["C0"], "equals", "C0F") is False
     assert _matches(["C0"], "equals", "XYZW") is False
+
+
+def test_tx_radios_parsing():
+    def decision(then):
+        engine = PolicyEngine(
+            {
+                "enabled": True,
+                "rules": [{"id": 1, "if": {"field": "mode", "value": "forward"}, "then": then}],
+            }
+        )
+        return engine.evaluate(_Pkt([]), {"mode": "forward"})
+
+    assert decision({"action": "allow", "tx_radios": ["omni", "yagi", "omni"]}).tx_radio_ids == (
+        "omni",
+        "yagi",
+    )
+    assert decision({"action": "allow", "tx_radios": "omni, yagi"}).tx_radio_ids == ("omni", "yagi")
+    assert decision({"action": "allow", "tx_radios": []}).tx_radio_ids is None
+    assert decision({"action": "allow"}).tx_radio_ids is None
+    assert decision({"action": "drop", "tx_radios": ["omni"]}).tx_radio_ids is None
+    assert "tx_radios=omni" in decision({"action": "log_only", "tx_radios": ["omni"]}).reason
