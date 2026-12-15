@@ -497,6 +497,10 @@ identities:
 #   #   false: RX local -> TX link,         RX link -> TX local
 #   #   true:  RX local -> TX link + local, RX link -> TX local + link
 #   # The bridge (other) radio is always attempted first.
+#   # A radio can set its own repeat_on_ingress under radios: (below), which
+#   # wins over this one for packets that radio hears.
+#   # For rules by sender or packet type, a policy rule can name the radios
+#   # with then.tx_radios (see the Policy Engine section of the README).
 #   repeat_on_ingress: false
 #
 #   # Packets this node originates (companions, repeater identity, room servers,
@@ -550,6 +554,8 @@ identities:
 #       rxen_pin: -1
 #   - id: link
 #     radio_type: sx1262
+#     # repeat_on_ingress: false   # optional; overrides fabric.repeat_on_ingress
+#     #                            # for packets this radio hears
 #     radio:
 #       frequency: 864200000      # different freq = LoRa backhaul band
 #       tx_power: 22

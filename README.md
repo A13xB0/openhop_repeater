@@ -324,6 +324,45 @@ web interface.
 ### Example: Drop Channel packets over two hops
 ![Policy Example](docs/policy-example1.png)
 
+### Choosing which radios repeat a packet
+
+On a node with two or more radios, an Allow or Log only rule can name the
+radios that repeat the packets it matches with `tx_radios`. Two fields help
+write those rules:
+
+- `rx_radio_id`: the radio that heard the packet.
+- `last_hop`: the repeater that passed a flood packet to us, from the end
+  of its path. It matches over the bytes both ids have, so `C0FFEE` matches
+  a 1-, 2- or 3-byte path hash, and a full public key or a pubkey group
+  works with `in`. A 1-byte hash is shared by many repeaters, so `C0` can
+  be any of them. Packets heard straight from their sender, and direct
+  packets, have no last hop.
+
+An omni for the local area and a Yagi aimed at repeater `C0FFEE`: what the
+Yagi hears from C0FFEE goes out the omni only, and what the omni hears goes
+out both.
+
+```yaml
+rules:
+  - id: yagi-c0ffee-omni-only
+    if:
+      all:
+        - {field: rx_radio_id, op: equals, value: yagi}
+        - {field: last_hop, op: starts_with, value: C0FFEE}
+    then: {action: allow, tx_radios: [omni]}
+  - id: omni-both
+    if: {field: rx_radio_id, op: equals, value: omni}
+    then: {action: allow, tx_radios: [omni, yagi]}
+```
+
+`tx_radios` overrides `fabric.tx_mode` for that packet. Radio names the node
+does not have are skipped (and logged once); a rule left with none uses the
+normal routing. Duty-cycle limits still apply per radio. Packets this node
+originates follow `fabric.origin_tx`, not these rules.
+
+Without rules, `repeat_on_ingress` can also be set per radio under
+`radios:`, overriding `fabric.repeat_on_ingress` for packets that radio hears.
+
 ## Upgrading
 
 ### Web Interface

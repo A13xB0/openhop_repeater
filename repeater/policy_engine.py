@@ -5,7 +5,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from openhop_core.protocol.constants import PAYLOAD_TYPE_GRP_DATA, PAYLOAD_TYPE_GRP_TXT
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_GRP_DATA,
+    PAYLOAD_TYPE_GRP_TXT,
+    PH_ROUTE_MASK,
+    ROUTE_TYPE_FLOOD,
+    ROUTE_TYPE_TRANSPORT_FLOOD,
+)
 from openhop_core.protocol.crypto import CryptoUtils
 
 logger = logging.getLogger("PolicyEngine")
@@ -33,6 +39,9 @@ class PolicyDecision:
     matched: bool = False
     rule_id: Optional[Any] = None
     reason: Optional[str] = None
+    # Radios a matched rule asked to repeat on (``then.tx_radios``); None leaves
+    # the choice to the node's fabric routing.
+    tx_radio_ids: Optional[tuple] = None
 
 
 class PolicyEngine:
@@ -84,8 +93,17 @@ class PolicyEngine:
             action = self._resolve_action(rule)
             rule_id = rule.get("id")
             rule_name = rule.get("name") or "unnamed"
+            tx_radio_ids = self._resolve_tx_radios(rule) if action != "drop" else None
             reason = f"Policy rule matched: id={rule_id}, name={rule_name}, action={action}"
-            return PolicyDecision(action=action, matched=True, rule_id=rule_id, reason=reason)
+            if tx_radio_ids:
+                reason += f", tx_radios={','.join(tx_radio_ids)}"
+            return PolicyDecision(
+                action=action,
+                matched=True,
+                rule_id=rule_id,
+                reason=reason,
+                tx_radio_ids=tx_radio_ids,
+            )
 
         return PolicyDecision(action=self.default_action, matched=False, reason="default_action")
 
@@ -106,6 +124,31 @@ class PolicyEngine:
             logger.warning("Unsupported policy action '%s', coercing to 'allow'", action)
             return "allow"
         return action
+
+    @staticmethod
+    def _resolve_tx_radios(rule: dict) -> Optional[tuple]:
+        """Radio ids from ``then.tx_radios``: a list, or one comma-separated string.
+
+        Order is kept and repeats dropped. Anything else, or an empty list, means
+        no override.
+        """
+        then_block = rule.get("then")
+        raw = then_block.get("tx_radios") if isinstance(then_block, dict) else None
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        if not isinstance(raw, (list, tuple)):
+            logger.warning("Policy rule %s: tx_radios must be a list of radio ids", rule.get("id"))
+            return None
+        ids: list[str] = []
+        for item in raw:
+            if item is None:
+                continue
+            rid = str(item).strip()
+            if rid and rid not in ids:
+                ids.append(rid)
+        return tuple(ids) or None
 
     def _rule_matches(self, rule: dict, packet, context: dict) -> bool:
         cond = rule.get("if", {})
@@ -141,6 +184,17 @@ class PolicyEngine:
             expected = self._resolve_value(condition.get("value"))
 
             actual = self._get_field_value(field, packet, context)
+            if field == "last_hop":
+                result = self._compare_node_id(actual, op, expected)
+                logger.debug(
+                    "Condition eval: field=%s op=%s expected=%r actual=%r -> %s",
+                    field,
+                    op,
+                    expected,
+                    actual,
+                    "MATCH" if result else "no match",
+                )
+                return result
             if field == "path_hashes":
                 actual = self._normalize_path_hash_values(actual)
                 expected = self._normalize_path_hash_values(expected)
@@ -220,6 +274,9 @@ class PolicyEngine:
         if field == "channel_decryptable":
             channel_info = self._get_channel_decrypt_info(packet)
             return bool(channel_info.get("decryptable", False))
+
+        if field == "last_hop":
+            return self._last_hop(packet)
 
         if field == "path_hashes":
             if hasattr(packet, "get_path_hashes_hex"):
@@ -642,6 +699,68 @@ class PolicyEngine:
             return normalized
 
         return cls._normalize_channel_hash_value(value)
+
+    @staticmethod
+    def _last_hop(packet) -> Optional[str]:
+        """The path hash of the repeater that relayed this flood packet to us.
+
+        A flood path lists each repeater it crossed, newest last. A packet heard
+        straight from its sender has an empty path, and a direct packet's path
+        is the route still ahead of it, not the hops behind it: both have no
+        last hop.
+        """
+        route = getattr(packet, "header", 0) & PH_ROUTE_MASK
+        if route not in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD):
+            return None
+        if not hasattr(packet, "get_path_hashes_hex"):
+            return None
+        hashes = packet.get_path_hashes_hex()
+        if not hashes:
+            return None
+        return str(hashes[-1]).upper()
+
+    @staticmethod
+    def _normalize_node_id(value: Any) -> Optional[str]:
+        """A node id or prefix as upper-case hex: 1 to 32 bytes, ``0x`` allowed."""
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if raw.lower().startswith("0x"):
+            raw = raw[2:]
+        if not raw:
+            return None
+        if len(raw) % 2 != 0 or len(raw) > 64:
+            raise ValueError("node id must be 1 to 32 bytes of hex")
+        if not all(ch in "0123456789abcdefABCDEF" for ch in raw):
+            raise ValueError("node id must be hex")
+        return raw.upper()
+
+    @classmethod
+    def _compare_node_id(cls, actual: Any, op: Any, expected: Any) -> bool:
+        """Compare a hop's path hash with a node id, over the bytes both have.
+
+        A path hash is the first 1-3 bytes of a node's public key, so
+        ``C0FFEE`` matches a 1-byte ``C0`` hop, and a full public key or
+        a pubkey group (``in``) matches its node's hop at any hash size.
+        """
+        op_name = str(op or "equals").lower()
+        if isinstance(expected, (list, tuple, set)):
+            expected_ids = [cls._normalize_node_id(v) for v in expected]
+        else:
+            expected_ids = [cls._normalize_node_id(expected)]
+        expected_ids = [v for v in expected_ids if v]
+
+        def same_node(hop: str, node_id: str) -> bool:
+            width = min(len(hop), len(node_id))
+            return hop[:width] == node_id[:width]
+
+        hop = str(actual).upper() if actual else None
+        matched = bool(hop) and any(same_node(hop, nid) for nid in expected_ids)
+        if op_name in ("equals", "eq", "==", "starts_with", "in", "is_in"):
+            return matched
+        if op_name in ("not_equals", "ne", "!=", "not_in"):
+            return bool(hop) and not matched
+        return False
 
     @staticmethod
     def _compare(actual: Any, op: Any, expected: Any) -> bool:

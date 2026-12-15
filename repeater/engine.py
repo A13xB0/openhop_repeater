@@ -199,6 +199,8 @@ class RepeaterHandler(BaseHandler):
         self.airtime_budgets = AirtimeBudgets(config)
         self.airtime_mgr = self.airtime_budgets.default
         self.policy_engine = PolicyEngine.from_runtime_config(config)
+        # tx_radios names already warned about, so a bad rule logs once, not per packet.
+        self._policy_unknown_radio_warned: set = set()
         self.seen_packets = OrderedDict()
         self._pending_packets: dict[str, _PendingPacket] = {}
         self.cache_ttl = max(
@@ -432,6 +434,11 @@ class RepeaterHandler(BaseHandler):
             # packet through the local path (TRACE forwarding) still carries its
             # ingress radio, so it resolves as the relay it is.
             tx_radio_ids = self._resolve_relay_tx_radio_ids(rx_radio_id)
+            # A matched policy rule that names radios overrides the fabric's
+            # choice for this packet, in any tx_mode.
+            policy_tx = self._policy_tx_radio_ids(policy_decision)
+            if policy_tx is not None:
+                tx_radio_ids = policy_tx
 
         original_path_hashes = packet.get_path_hashes_hex()
         path_hash_size = packet.get_path_hash_size()
@@ -2478,9 +2485,57 @@ class RepeaterHandler(BaseHandler):
         if rx_id not in ids:
             return None
         bridge_id = ids[1] if ids[0] == rx_id else ids[0]
-        if fabric_cfg.get("repeat_on_ingress") is True:
+        if self._repeats_on_ingress(rx_id):
             return (bridge_id, rx_id)
         return (bridge_id,)
+
+    def _repeats_on_ingress(self, rx_radio_id: str) -> bool:
+        """Whether a packet heard on ``rx_radio_id`` is also repeated on that radio.
+
+        ``radios[].repeat_on_ingress`` decides for its own radio; a radio that
+        leaves it out follows ``fabric.repeat_on_ingress``.
+        """
+        radios_cfg = self.config.get("radios")
+        if isinstance(radios_cfg, list):
+            for entry in radios_cfg:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("id") or entry.get("radio_id") or "") != rx_radio_id:
+                    continue
+                value = entry.get("repeat_on_ingress")
+                if isinstance(value, bool):
+                    return value
+                break
+        return self._fabric_cfg().get("repeat_on_ingress") is True
+
+    def _policy_tx_radio_ids(self, decision: PolicyDecision) -> Optional[Tuple[str, ...]]:
+        """The radios a matched policy rule named with ``tx_radios``, if any apply.
+
+        Names that are not radios of this node are skipped with a warning. A
+        rule left with none, or a node without a multi-radio fabric, returns
+        None so the normal fabric routing decides.
+        """
+        wanted = getattr(decision, "tx_radio_ids", None)
+        if not wanted:
+            return None
+        _, ids = self._fabric_endpoints()
+        if not ids or len(ids) < 2:
+            return None
+        known = [rid for rid in wanted if rid in ids]
+        unknown = [rid for rid in wanted if rid not in ids]
+        if unknown:
+            warned = self._policy_unknown_radio_warned
+            fresh = set(unknown) - warned
+            if fresh:
+                warned.update(fresh)
+                logger.warning(
+                    "Policy rule %s names tx_radios that are not radios on this node: %s "
+                    "(radios: %s)",
+                    decision.rule_id,
+                    ", ".join(sorted(fresh)),
+                    ", ".join(ids),
+                )
+        return tuple(known) if known else None
 
     def _resolve_bridge_pair_tx_radio(self, rx_radio_id: Optional[str]) -> Optional[str]:
         """Return deterministic pair TX radio for bridge mode (A->B, B->A)."""
