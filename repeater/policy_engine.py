@@ -5,7 +5,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from openhop_core.protocol.constants import PAYLOAD_TYPE_GRP_DATA, PAYLOAD_TYPE_GRP_TXT
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_GRP_DATA,
+    PAYLOAD_TYPE_GRP_TXT,
+    PAYLOAD_TYPE_TRACE,
+)
 from openhop_core.protocol.crypto import CryptoUtils
 
 logger = logging.getLogger("PolicyEngine")
@@ -16,6 +20,8 @@ SUPPORTED_ACTIONS = {
     "drop",
     "log_only",
 }
+
+NODE_FIELDS = {"last_hop", "next_hop", "recipient"}
 
 
 def default_policy_engine_config() -> dict[str, Any]:
@@ -33,6 +39,7 @@ class PolicyDecision:
     matched: bool = False
     rule_id: Optional[Any] = None
     reason: Optional[str] = None
+    tx_radio_ids: Optional[tuple] = None
 
 
 class PolicyEngine:
@@ -85,7 +92,10 @@ class PolicyEngine:
             rule_id = rule.get("id")
             rule_name = rule.get("name") or "unnamed"
             reason = f"Policy rule matched: id={rule_id}, name={rule_name}, action={action}"
-            return PolicyDecision(action=action, matched=True, rule_id=rule_id, reason=reason)
+            tx_radio_ids = self._resolve_tx_radios(rule)
+            if tx_radio_ids:
+                reason += f", tx_radios={','.join(tx_radio_ids)}"
+            return PolicyDecision(action, True, rule_id, reason, tx_radio_ids)
 
         return PolicyDecision(action=self.default_action, matched=False, reason="default_action")
 
@@ -106,6 +116,12 @@ class PolicyEngine:
             logger.warning("Unsupported policy action '%s', coercing to 'allow'", action)
             return "allow"
         return action
+
+    @staticmethod
+    def _resolve_tx_radios(rule: dict) -> Optional[tuple]:
+        then_block = rule.get("then")
+        ids = then_block.get("tx_radios") if isinstance(then_block, dict) else None
+        return tuple(str(i) for i in ids) or None if isinstance(ids, list) else None
 
     def _rule_matches(self, rule: dict, packet, context: dict) -> bool:
         cond = rule.get("if", {})
@@ -147,7 +163,8 @@ class PolicyEngine:
             if field == "channel_hash":
                 actual = self._normalize_channel_hash_values(actual)
                 expected = self._normalize_channel_hash_values(expected)
-            result = self._compare(actual, op, expected)
+            compare = self._compare_node_id if field in NODE_FIELDS else self._compare
+            result = compare(actual, op, expected)
             logger.debug(
                 "Condition eval: field=%s op=%s expected=%r actual=%r -> %s",
                 field,
@@ -220,6 +237,18 @@ class PolicyEngine:
         if field == "channel_decryptable":
             channel_info = self._get_channel_decrypt_info(packet)
             return bool(channel_info.get("decryptable", False))
+
+        if field == "last_hop":
+            hashes = packet.get_path_hashes_hex() if packet.is_route_flood() else []
+            return hashes[-1] if hashes else None
+
+        if field == "next_hop":
+            return self._next_hop(packet, context.get("local_transmission"))
+
+        if field == "recipient":
+            # Set on packets this node addressed; on air there is only one byte of it.
+            key = getattr(packet, "_dest_pubkey", None)
+            return key.hex() if key else None
 
         if field == "path_hashes":
             if hasattr(packet, "get_path_hashes_hex"):
@@ -642,6 +671,32 @@ class PolicyEngine:
             return normalized
 
         return cls._normalize_channel_hash_value(value)
+
+    @staticmethod
+    def _next_hop(packet, local_transmission: bool) -> Optional[str]:
+        """The repeater after this one on a direct packet's route."""
+        if not packet.is_route_direct():
+            return None
+        # A packet heard on RF still lists this node first.
+        index = 0 if local_transmission else 1
+        if packet.get_payload_type() == PAYLOAD_TYPE_TRACE:
+            # Tag (4), auth (4), flags (1), then the route; path_len counts the hops done.
+            payload = bytes(packet.payload)
+            size = 1 << (payload[8] & 0x03) if len(payload) > 8 else 1
+            start = 9 + (packet.path_len + index) * size
+            return payload[start : start + size].hex() or None
+        return next(iter(packet.get_path_hashes_hex()[index:]), None)
+
+    @staticmethod
+    def _compare_node_id(actual: Any, op: Any, expected: Any) -> bool:
+        """Compare node ids of different lengths over the bytes both have."""
+        if not actual:
+            return False
+        values = expected if isinstance(expected, (list, tuple, set)) else [expected]
+        ids = [bytes.fromhex(str(v).lower().removeprefix("0x")).hex() for v in values]
+        actual = actual.lower()
+        matched = any(i and (actual.startswith(i) or i.startswith(actual)) for i in ids)
+        return matched != (str(op).lower() in ("not_equals", "ne", "!=", "not_in"))
 
     @staticmethod
     def _compare(actual: Any, op: Any, expected: Any) -> bool:

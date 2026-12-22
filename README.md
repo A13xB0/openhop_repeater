@@ -328,6 +328,33 @@ web interface.
 ### Example: Drop Channel packets over two hops
 ![Policy Example](docs/policy-example1.png)
 
+### Choosing which radios send a packet
+
+With two or more radios, `tx_radios` on a rule picks the ones that send what it matches, overriding `fabric.tx_mode` and `fabric.origin_tx`. A disconnected radio is skipped until it is back.
+
+| Field | Matches |
+|---|---|
+| `rx_radio_id` | The radio that heard the packet |
+| `last_hop` | The repeater a flood packet came from |
+| `next_hop` | The repeater a direct packet or trace goes to next |
+| `recipient` | Who a packet from this node is for |
+
+The last three take a public key, a prefix or a pubkey group. A 1-byte path hash matches any key that starts with it.
+
+For an omni, and a Yagi aimed at repeater `C0FFEE`:
+
+```yaml
+rules:
+  - id: 1
+    name: via C0FFEE
+    if: {field: next_hop, op: equals, value: C0FFEE}
+    then: {action: allow, tx_radios: [yagi]}
+  - id: 2
+    name: from C0FFEE
+    if: {field: last_hop, op: equals, value: C0FFEE}
+    then: {action: allow, tx_radios: [omni]}
+```
+
 ## Upgrading
 
 ### Web Interface
