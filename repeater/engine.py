@@ -432,6 +432,7 @@ class RepeaterHandler(BaseHandler):
             # packet through the local path (TRACE forwarding) still carries its
             # ingress radio, so it resolves as the relay it is.
             tx_radio_ids = self._resolve_relay_tx_radio_ids(rx_radio_id)
+        tx_radio_ids = self._policy_tx_radio_ids(policy_decision) or tx_radio_ids
 
         original_path_hashes = packet.get_path_hashes_hex()
         path_hash_size = packet.get_path_hash_size()
@@ -2481,6 +2482,14 @@ class RepeaterHandler(BaseHandler):
         if fabric_cfg.get("repeat_on_ingress") is True:
             return (bridge_id, rx_id)
         return (bridge_id,)
+
+    def _policy_tx_radio_ids(self, decision: PolicyDecision) -> Optional[Tuple[str, ...]]:
+        """The connected radios a rule named, or every connected one if it named none of them."""
+        fabric, ids = self._fabric_endpoints()
+        if not decision.tx_radio_ids or not ids or len(ids) < 2:
+            return None
+        ready = [i for i in ids if getattr(fabric.radios[i], "is_connected", True) is not False]
+        return tuple(i for i in decision.tx_radio_ids if i in ready) or tuple(ready) or None
 
     def _resolve_bridge_pair_tx_radio(self, rx_radio_id: Optional[str]) -> Optional[str]:
         """Return deterministic pair TX radio for bridge mode (A->B, B->A)."""
